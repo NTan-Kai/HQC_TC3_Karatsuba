@@ -81,6 +81,9 @@ typedef uint64_t U64;
 #define PL_CLK_MHZ_DEFAULT    250.0                         /* used if pl0_ref unknown */
 #define PL0_RATE_PATH         "/sys/kernel/debug/clk/pl0_ref/clk_rate"
 #define AFI_FS_PHYS           UINT64_C(0xFD615000)          /* FPD_SLCR AFI_FS        */
+#define CRL_APB_PHYS          UINT64_C(0xFF5E0000)          /* clock control (LPD)    */
+#define PL0_REF_CTRL_OFF      0xC0u
+#define PL_CLK_STATE_FILE     "/run/hqc_pl_clk"             /* written by pl_clk      */
 #define TIMEOUT_SECONDS       2.0
 
 
@@ -203,10 +206,36 @@ static int ddr_buffer_reserved(void)
     return overlap ? 0 : 1;
 }
 
-/* Real PL clock from the clock framework; returns PL_CLK_MHZ_DEFAULT if unknown. */
+/* Clock set by the pl_clk tool: valid only if PL0_REF_CTRL still holds the saved value. */
+static int pl_clock_from_tool(double *mhz)
+{
+    unsigned int saved;
+    double m;
+    int ok;
+    FILE *fp = fopen(PL_CLK_STATE_FILE, "r");
+    if (fp == NULL) return 0;
+    ok = (fscanf(fp, "%x %lf", &saved, &m) == 2);
+    fclose(fp);
+    if (!ok) return 0;
+
+    int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+    if (fd < 0) return 0;
+    volatile U32 *crl = mmap(NULL, 0x1000, PROT_READ, MAP_SHARED, fd, (off_t)CRL_APB_PHYS);
+    close(fd);
+    if (crl == MAP_FAILED) return 0;
+    U32 now = crl[PL0_REF_CTRL_OFF / 4u];
+    munmap((void *)crl, 0x1000);
+    if (now != saved) return 0;
+    *mhz = m;
+    return 1;
+}
+
+/* Real PL clock: 2 = set by pl_clk, 1 = clock framework (debugfs), 0 = default. */
 static double pl_clock_mhz(int *measured)
 {
     unsigned long long hz = 0;
+    double mhz;
+    if (pl_clock_from_tool(&mhz)) { *measured = 2; return mhz; }
     FILE *fp = fopen(PL0_RATE_PATH, "r");
     *measured = 0;
     if (fp != NULL) {
@@ -555,7 +584,8 @@ int main(int argc, char **argv)
     printf("Output        : %s\n", file_c);
     printf("Check         : %s (%d wrong words)\n", errors ? "FAIL" : "PASS", errors);
     printf("PL clock      : %.3f MHz (%s)\n", clk_mhz,
-           clk_measured ? "read from pl0_ref" : "default, pl0_ref not readable");
+           clk_measured == 2 ? "set by pl_clk" :
+           clk_measured == 1 ? "read from pl0_ref" : "default, pl0_ref not readable");
     printf("Cycles        : total %" PRIu64 ", core %" PRIu64 ", reduce %" PRIu64 "\n",
            st.cyc_total, st.cyc_core, st.cyc_reduce);
     printf("HW time       : %.2f us (cycles / clock)\n", st.cyc_total / clk_mhz);
